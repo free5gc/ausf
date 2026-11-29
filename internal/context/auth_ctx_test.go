@@ -128,3 +128,31 @@ func TestConfirmAuthCtxKeepsReplacement(t *testing.T) {
 	require.True(t, ok)
 	require.Same(t, old, confirmed)
 }
+
+func TestGetAuthCtxByRand(t *testing.T) {
+	clock := time.Unix(1_000_000, 0)
+	useClock(t, &clock)
+	ctx := &AUSFContext{}
+	first := &AusfUeContext{Supi: authCtxTestSupi, SupiOrSuci: authCtxTestSuci, Rand: "aaaa"}
+	second := &AusfUeContext{Supi: authCtxTestSupi, SupiOrSuci: authCtxTestSuci, Rand: "bbbb"}
+	ctx.AddAuthCtx("first", first)
+	ctx.AddAuthCtx("second", second)
+
+	id, got, ok := ctx.GetAuthCtxByRand(authCtxTestSuci, "AAAA")
+	require.True(t, ok)
+	require.Equal(t, "first", id)
+	require.Same(t, first, got)
+	id, got, ok = ctx.GetAuthCtxByRand(authCtxTestSuci, "bbbb")
+	require.True(t, ok)
+	require.Equal(t, "second", id)
+	require.Same(t, second, got)
+
+	_, _, ok = ctx.GetAuthCtxByRand(authCtxTestSupi, "aaaa")
+	require.False(t, ok, "an authentication is found by another identity")
+	_, _, ok = ctx.GetAuthCtxByRand(authCtxTestSuci, "cccc")
+	require.False(t, ok, "an authentication is found by another RAND")
+
+	clock = clock.Add(authCtxLifetime)
+	_, _, ok = ctx.GetAuthCtxByRand(authCtxTestSuci, "aaaa")
+	require.False(t, ok, "an expired authentication is found")
+}

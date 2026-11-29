@@ -119,16 +119,17 @@ func TestAuth5gAkaConfirmRejectsEapAkaPrimeContext(t *testing.T) {
 	}
 }
 
-// eapChallengeResponseWithEmptyKey returns an EAP-Response/AKA'-Challenge with
-// a 4-octet AT_RES and an AT_MAC computed with an empty K_aut.
-func eapChallengeResponseWithEmptyKey() []byte {
+// eapChallengeResponse returns an EAP-Response/AKA'-Challenge with res, whose
+// length is a multiple of 4 octets, in AT_RES and an AT_MAC computed with kAut.
+func eapChallengeResponse(kAut, res []byte) []byte {
 	pkt := []byte{2, 7, 0, 0, ausf_context.EAP_AKA_PRIME_TYPENUM, ausf_context.AKA_CHALLENGE_SUBTYPE, 0, 0}
-	pkt = append(pkt, ausf_context.AT_RES_ATTRIBUTE, 2, 0, 32, 0, 0, 0, 0)
+	pkt = append(pkt, ausf_context.AT_RES_ATTRIBUTE, byte(1+len(res)/4), 0, byte(8*len(res)))
+	pkt = append(pkt, res...)
 	pkt = append(pkt, ausf_context.AT_MAC_ATTRIBUTE, 5, 0, 0)
 	macAt := len(pkt)
 	pkt = append(pkt, make([]byte, 16)...)
 	pkt[2], pkt[3] = byte(len(pkt)>>8), byte(len(pkt))
-	h := hmac.New(sha256.New, nil)
+	h := hmac.New(sha256.New, kAut)
 	h.Write(pkt)
 	copy(pkt[macAt:], h.Sum(nil)[:16])
 	return pkt
@@ -153,7 +154,7 @@ func TestEapAuthConfirmRejects5gAkaContext(t *testing.T) {
 	rec := httptest.NewRecorder()
 	ginCtx, _ := gin.CreateTestContext(rec)
 	p.EapAuthComfirmRequestProcedure(ginCtx, models.Ausf_UEAU_EapSession{
-		EapPayload: base64.StdEncoding.EncodeToString(eapChallengeResponseWithEmptyKey()),
+		EapPayload: base64.StdEncoding.EncodeToString(eapChallengeResponse(nil, make([]byte, 4))),
 	}, authCtxId)
 
 	require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())

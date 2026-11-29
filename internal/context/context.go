@@ -46,6 +46,7 @@ type AUSFContext struct {
 
 type AusfUeContext struct {
 	Supi               string
+	SupiOrSuci         string
 	Kausf              string
 	Kseaf              string
 	ServingNetworkName string
@@ -146,9 +147,8 @@ func NewAusfUeContext(identifier string) (ausfUeContext *AusfUeContext) {
 }
 
 // AddAuthCtx stores an authentication that is not confirmed yet under its
-// authCtxId, the SUCI or SUPI of the request that started it (TS 33.501
-// clause 6.1.3.2), and replaces an earlier one under the same authCtxId. It
-// first removes the authentications whose lifetime has passed.
+// authCtxId, and replaces an earlier one under the same authCtxId. It first
+// removes the authentications whose lifetime has passed.
 func (c *AUSFContext) AddAuthCtx(authCtxId string, ue *AusfUeContext) {
 	c.authCtxMu.Lock()
 	defer c.authCtxMu.Unlock()
@@ -179,6 +179,22 @@ func (c *AUSFContext) GetAuthCtx(authCtxId string) (*AusfUeContext, bool) {
 		return nil, false
 	}
 	return ctx.ue, true
+}
+
+// GetAuthCtxByRand returns the authCtxId and the authentication in progress
+// that the request for supiOrSuci started and that sent rand to the UE, unless
+// its lifetime has passed. A resynchronisation names its authentication by
+// these two (TS 33.501 clause 6.1.3.3.2).
+func (c *AUSFContext) GetAuthCtxByRand(supiOrSuci, rand string) (string, *AusfUeContext, bool) {
+	c.authCtxMu.Lock()
+	defer c.authCtxMu.Unlock()
+	t := now()
+	for authCtxId, ctx := range c.authCtxs {
+		if ctx.ue.SupiOrSuci == supiOrSuci && strings.EqualFold(ctx.ue.Rand, rand) && t.Before(ctx.expires) {
+			return authCtxId, ctx.ue, true
+		}
+	}
+	return "", nil, false
 }
 
 // ConfirmAuthCtx moves a successful authentication from its authCtxId to the
