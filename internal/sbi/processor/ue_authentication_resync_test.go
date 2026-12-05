@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -24,16 +25,18 @@ const (
 	resyncSnName     = "5G:mnc093.mcc208.3gppnetwork.org"
 	resyncStoredRand = "0123456789abcdef0123456789abcdef"
 	resyncAuts       = "00112233445566778899aabbccdd"
+	resyncAuthCtxId  = "0b6f4a43-6d1c-4a8e-9d36-2f6f3f0b9a51"
 )
 
-// newResyncTestProcessor stores an authentication context under resyncSuci and
+// newResyncTestProcessor stores an authentication context under resyncAuthCtxId and
 // mocks NRF discovery and the UDM. The UDM rejects every request, as the real
 // one would for these made-up AUTS values; the returned slice records the
 // resynchronizationInfo of each request it received.
 func newResyncTestProcessor(t *testing.T) (*Processor, *[]models.Udm_UEAU_ResynchronizationInfo) {
 	p := newTestProcessor(t)
-	ausf_context.GetSelf().AddAuthCtx(resyncSuci, &ausf_context.AusfUeContext{
+	ausf_context.GetSelf().AddAuthCtx(resyncAuthCtxId, &ausf_context.AusfUeContext{
 		Supi:               resyncSupi,
+		SupiOrSuci:         resyncSuci,
 		ServingNetworkName: resyncSnName,
 		AuthStatus:         models.Ausf_UEAU_AuthResult_ONGOING,
 		Rand:               resyncStoredRand,
@@ -107,7 +110,61 @@ func TestEapAkaPrimeSynchronizationFailureUsesContextRand(t *testing.T) {
 
 	ginCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
 	p.EapAuthComfirmRequestProcedure(ginCtx,
-		models.Ausf_UEAU_EapSession{EapPayload: base64.StdEncoding.EncodeToString(pkt)}, resyncSuci)
+		models.Ausf_UEAU_EapSession{EapPayload: base64.StdEncoding.EncodeToString(pkt)}, resyncAuthCtxId)
 
 	require.Equal(t, []models.Udm_UEAU_ResynchronizationInfo{{Rand: resyncStoredRand, Auts: resyncAuts}}, *forwarded)
+}
+
+// A resynchronisation replaces the authentication that it names under its
+// authCtxId, so the RAND of the replaced challenge is not accepted again
+// (TS 33.501 clause 6.1.3.3.2).
+func TestUeAuthResyncKeepsAuthCtxId(t *testing.T) {
+	const (
+		authCtxId = "6a3e2c1d-8f47-4b19-a0d5-93c7e8f1b264"
+		supi      = "imsi-208930000000004"
+		suci      = "suci-0-208-93-0000-0-0-0000000004"
+	)
+	p := newTestProcessor(t)
+	oldRand := strings.Repeat("44", 16)
+	ausf_context.GetSelf().AddAuthCtx(authCtxId, &ausf_context.AusfUeContext{
+		Supi:               supi,
+		SupiOrSuci:         suci,
+		ServingNetworkName: resyncSnName,
+		AuthStatus:         models.Ausf_UEAU_AuthResult_ONGOING,
+		Rand:               oldRand,
+	})
+	newRand := strings.Repeat("55", 16)
+	gock.New("http://127.0.0.3:8000").
+		Post("/nudm-ueau/v1/" + suci + "/security-information/generate-auth-data").
+		Reply(http.StatusOK).
+		JSON(models.Udm_UEAU_AuthenticationInfoResult{
+			AuthType: models.Udm_UEAU_AuthType_5_G_AKA,
+			Supi:     supi,
+			AuthenticationVector: &models.Udm_UEAU_AuthenticationVector{
+				AvType: models.Udm_UEAU_AvType_5_G_HE_AKA, Rand: newRand, Autn: strings.Repeat("33", 16),
+				XresStar: strings.Repeat("bb", 16), Kausf: strings.Repeat("b2", 32),
+			},
+		})
+	resync := func() *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		ginCtx, _ := gin.CreateTestContext(rec)
+		p.UeAuthPostRequestProcedure(ginCtx, models.Ausf_UEAU_AuthenticationInfo{
+			SupiOrSuci:         suci,
+			ServingNetworkName: resyncSnName,
+			ResynchronizationInfo: &models.Udm_UEAU_ResynchronizationInfo{
+				Rand: oldRand, Auts: resyncAuts,
+			},
+		})
+		return rec
+	}
+
+	rec := resync()
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	require.True(t, strings.HasSuffix(rec.Header().Get("Location"), "/ue-authentications/"+authCtxId))
+	got, ok := ausf_context.GetSelf().GetAuthCtx(authCtxId)
+	require.True(t, ok)
+	require.Equal(t, newRand, got.Rand)
+
+	rec = resync()
+	require.Equal(t, http.StatusForbidden, rec.Code, "the replaced challenge is resynchronised again")
 }
