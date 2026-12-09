@@ -134,6 +134,7 @@ func Init() {
 }
 
 type NFContext interface {
+	OAuth2Enabled() bool
 	AuthorizationCheck(token string, serviceName models.Nrf_NFMgmt_ServiceName) error
 }
 
@@ -307,4 +308,8 @@ func (c *AUSFContext) AuthorizationCheck(token string, serviceName models.Nrf_NF
 		NFInstanceID: c.NfId,
 		NFType:       models.Nrf_NFMgmt_NFType_AUSF,
 	}, c.NrfNfInstanceID, c.NrfCertPem)
+}
+
+func (c *AUSFContext) OAuth2Enabled() bool {
+	return c.OAuth2Required
 }
