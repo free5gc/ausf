@@ -15,14 +15,13 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/net/http2"
-	"golang.org/x/net/http2/h2c"
 	"golang.org/x/oauth2"
 
 	ausf_context "github.com/free5gc/ausf/internal/context"
 	"github.com/free5gc/openapi"
 	"github.com/free5gc/openapi/models"
 	Nnrf_NFDiscovery "github.com/free5gc/openapi/nrf/NFDisc"
+	"github.com/free5gc/openapi/testutil"
 	"github.com/free5gc/util/nfheartbeat"
 )
 
@@ -39,8 +38,7 @@ type oauthTokenServer struct {
 	downstream []oauthDownstreamRequest
 }
 
-// Use real HTTP/2 cleartext, matching the production OpenAPI client. No gock
-// interception, global transport replacement, or access to private caches.
+// Use real HTTP/2 mutual TLS with the production OpenAPI client.
 func newOAuthTokenServer(t *testing.T, reply func(int) (int, string)) *oauthTokenServer {
 	t.Helper()
 	s := &oauthTokenServer{}
@@ -102,7 +100,7 @@ func newOAuthTokenServer(t *testing.T, reply func(int) (int, string)) *oauthToke
 			http.NotFound(w, r)
 		}
 	})
-	s.Server = httptest.NewServer(h2c.NewHandler(handler, &http2.Server{}))
+	s.Server = testutil.NewTLS(t).Server(t, handler)
 	t.Cleanup(s.Close)
 	return s
 }
