@@ -1,6 +1,7 @@
 package processor
 
 import (
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
@@ -172,12 +173,150 @@ func TestAuth5gAkaConfirmKeepsEachAuthenticationOfOneSupi(t *testing.T) {
 	}
 }
 
+// Two authentications started by one SUCI run at the same time, as when a
+// second REGISTRATION REQUEST repeats a UE's SUCI during its authentication.
+// The UE's answer to its own challenge, the first, must be checked against that
+// challenge: a 5G AKA confirmation, an EAP-AKA' response and a
+// resynchronisation.
+func TestUeAuthKeepsEachAuthenticationOfOneSuci(t *testing.T) {
+	const (
+		supi   = "imsi-208930000000001"
+		suci   = "suci-0-208-93-0000-0-0-0000000001"
+		snName = "5G:mnc093.mcc208.3gppnetwork.org"
+		auts   = "00112233445566778899aabbccdd"
+	)
+	akaVectors := []models.Udm_UEAU_AuthenticationVector{
+		{
+			AvType: models.Udm_UEAU_AvType_5_G_HE_AKA, Rand: strings.Repeat("11", 16), Autn: strings.Repeat("33", 16),
+			XresStar: strings.Repeat("aa", 16), Kausf: strings.Repeat("a1", 32),
+		},
+		{
+			AvType: models.Udm_UEAU_AvType_5_G_HE_AKA, Rand: strings.Repeat("22", 16), Autn: strings.Repeat("33", 16),
+			XresStar: strings.Repeat("bb", 16), Kausf: strings.Repeat("b2", 32),
+		},
+	}
+	eapVectors := []models.Udm_UEAU_AuthenticationVector{
+		{
+			AvType: models.Udm_UEAU_AvType_EAP_AKA_PRIME, Rand: strings.Repeat("11", 16), Autn: strings.Repeat("33", 16),
+			Xres: strings.Repeat("aa", 8), CkPrime: strings.Repeat("a1", 16), IkPrime: strings.Repeat("a2", 16),
+		},
+		{
+			AvType: models.Udm_UEAU_AvType_EAP_AKA_PRIME, Rand: strings.Repeat("22", 16), Autn: strings.Repeat("33", 16),
+			Xres: strings.Repeat("bb", 8), CkPrime: strings.Repeat("b1", 16), IkPrime: strings.Repeat("b2", 16),
+		},
+	}
+	kseaf := func(t *testing.T, kausf []byte) string {
+		k, err := ueauth.GetKDFValue(kausf, ueauth.FC_FOR_KSEAF_DERIVATION, []byte(snName),
+			ueauth.KDFLen([]byte(snName)))
+		require.NoError(t, err)
+		return hex.EncodeToString(k)
+	}
+	// start runs one POST for suci per vector, and returns the processor, the
+	// authCtxId of each authentication and the resynchronizationInfo that the
+	// UDM received.
+	start := func(t *testing.T, authType models.Udm_UEAU_AuthType, vectors []models.Udm_UEAU_AuthenticationVector) (
+		*Processor, []string, *[]models.Udm_UEAU_ResynchronizationInfo,
+	) {
+		p := newTestProcessor(t)
+		t.Cleanup(func() { ausf_context.GetSelf().RemoveUEAuthenticationContext(supi) })
+		udmPath := "/nudm-ueau/v1/" + suci + "/security-information/generate-auth-data"
+		for i := range vectors {
+			gock.New("http://127.0.0.3:8000").Post(udmPath).Reply(http.StatusOK).
+				JSON(models.Udm_UEAU_AuthenticationInfoResult{
+					AuthType: authType, Supi: supi, AuthenticationVector: &vectors[i],
+				})
+		}
+		forwarded := []models.Udm_UEAU_ResynchronizationInfo{}
+		gock.New("http://127.0.0.3:8000").Post(udmPath).Persist().
+			AddMatcher(func(r *http.Request, _ *gock.Request) (bool, error) {
+				var req models.Udm_UEAU_AuthenticationInfoRequest
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					return false, err
+				}
+				if req.ResynchronizationInfo != nil {
+					forwarded = append(forwarded, *req.ResynchronizationInfo)
+				}
+				return true, nil
+			}).
+			Reply(http.StatusForbidden).
+			JSON(models.ProblemDetails{Status: http.StatusForbidden, Cause: "AUTHENTICATION_REJECTED"})
+		gock.New("http://127.0.0.3:8000").Post("/nudm-ueau/v1/.*/auth-events").Persist().
+			Reply(http.StatusCreated).JSON(models.Udm_UEAU_AuthEvent{})
+
+		authCtxIds := make([]string, len(vectors))
+		for i := range vectors {
+			rec := httptest.NewRecorder()
+			ginCtx, _ := gin.CreateTestContext(rec)
+			p.UeAuthPostRequestProcedure(ginCtx, models.Ausf_UEAU_AuthenticationInfo{
+				SupiOrSuci:         suci,
+				ServingNetworkName: snName,
+			})
+			require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+			_, authCtxIds[i], _ = strings.Cut(rec.Header().Get("Location"), "/ue-authentications/")
+		}
+		return p, authCtxIds, &forwarded
+	}
+
+	t.Run("5G AKA confirmation", func(t *testing.T) {
+		p, authCtxIds, _ := start(t, models.Udm_UEAU_AuthType_5_G_AKA, akaVectors)
+		for i, v := range akaVectors {
+			kausf, err := hex.DecodeString(v.Kausf)
+			require.NoError(t, err)
+			rec := httptest.NewRecorder()
+			ginCtx, _ := gin.CreateTestContext(rec)
+			resStar := v.XresStar
+			p.Auth5gAkaComfirmRequestProcedure(ginCtx, models.Ausf_UEAU_ConfirmationData{ResStar: &resStar},
+				authCtxIds[i])
+
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			var rsp models.Ausf_UEAU_ConfirmationDataResponse
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &rsp))
+			require.Equal(t, models.Ausf_UEAU_AuthResult_SUCCESS, rsp.AuthResult, "authentication %d", i)
+			require.Equal(t, kseaf(t, kausf), rsp.Kseaf)
+		}
+	})
+
+	t.Run("EAP-AKA' session", func(t *testing.T) {
+		p, authCtxIds, _ := start(t, models.Udm_UEAU_AuthType_EAP_AKA_PRIME, eapVectors)
+		v := eapVectors[0]
+		_, kAut, _, _, emsk := eapAkaPrimePrf(v.IkPrime, v.CkPrime, strings.TrimPrefix(supi, "imsi-"))
+		res, err := hex.DecodeString(v.Xres)
+		require.NoError(t, err)
+		rec := httptest.NewRecorder()
+		ginCtx, _ := gin.CreateTestContext(rec)
+		p.EapAuthComfirmRequestProcedure(ginCtx, models.Ausf_UEAU_EapSession{
+			EapPayload: base64.StdEncoding.EncodeToString(eapChallengeResponse(kAut, res)),
+		}, authCtxIds[0])
+
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var rsp models.Ausf_UEAU_EapSession
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &rsp))
+		require.Equal(t, models.Ausf_UEAU_AuthResult_SUCCESS, rsp.AuthResult)
+		require.Equal(t, kseaf(t, emsk[:32]), rsp.KSeaf)
+	})
+
+	t.Run("5G AKA resynchronisation", func(t *testing.T) {
+		p, _, forwarded := start(t, models.Udm_UEAU_AuthType_5_G_AKA, akaVectors)
+		rec := httptest.NewRecorder()
+		ginCtx, _ := gin.CreateTestContext(rec)
+		resync := models.Udm_UEAU_ResynchronizationInfo{Rand: akaVectors[0].Rand, Auts: auts}
+		p.UeAuthPostRequestProcedure(ginCtx, models.Ausf_UEAU_AuthenticationInfo{
+			SupiOrSuci:            suci,
+			ServingNetworkName:    snName,
+			ResynchronizationInfo: &resync,
+		})
+
+		require.Equal(t, []models.Udm_UEAU_ResynchronizationInfo{resync}, *forwarded)
+	})
+}
+
 // A resynchronisation whose new vector cannot be used must not replace the
 // authentication context that the UE answered.
 func TestUeAuthResyncWithUnusableVectorKeepsContext(t *testing.T) {
 	p := newTestProcessor(t)
 	previous := &ausf_context.AusfUeContext{
 		Supi:               resyncSupi,
+		SupiOrSuci:         resyncSuci,
 		ServingNetworkName: resyncSnName,
 		AuthStatus:         models.Ausf_UEAU_AuthResult_ONGOING,
 		Rand:               resyncStoredRand,

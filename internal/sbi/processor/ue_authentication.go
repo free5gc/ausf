@@ -19,6 +19,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/gopacket"
 	"github.com/google/gopacket/layers"
+	"github.com/google/uuid"
 
 	ausf_context "github.com/free5gc/ausf/internal/context"
 	"github.com/free5gc/ausf/internal/logger"
@@ -178,9 +179,10 @@ func (p *Processor) EapAuthComfirmRequestProcedure(
 				var authInfo models.Ausf_UEAU_AuthenticationInfo
 				AUTS := decodeEapAkaPrimePkt.Attributes[ausf_context.AT_AUTS_ATTRIBUTE].Value
 				resynchronizationInfo := &models.Udm_UEAU_ResynchronizationInfo{
+					Rand: ausfCurrentContext.Rand,
 					Auts: hex.EncodeToString(AUTS[:]),
 				}
-				authInfo.SupiOrSuci = eapSessionID
+				authInfo.SupiOrSuci = ausfCurrentContext.SupiOrSuci
 				authInfo.ServingNetworkName = servingNetworkName
 				authInfo.ResynchronizationInfo = resynchronizationInfo
 				p.UeAuthPostRequestProcedure(c, authInfo)
@@ -285,26 +287,22 @@ func (p *Processor) UeAuthPostRequestProcedure(
 	authInfoReq.AusfInstanceId = self.GetSelfID()
 
 	var lastEapID uint8
+	// The authCtxId is the AUSF's own: a SUCI or SUPI can start more than one
+	// authentication at a time. A resynchronisation keeps the authCtxId of the
+	// authentication that it replaces.
+	authCtxId := uuid.NewString()
 	if updateAuthenticationInfo.ResynchronizationInfo != nil {
 		logger.UeAuthLog.Warningln("Auts: ", updateAuthenticationInfo.ResynchronizationInfo.Auts)
-		ausfCurrentContext, ok := self.GetAuthCtx(supiOrSuci)
-		if !ok {
-			logger.UeAuthLog.Warningln("Resync failed: AusfUeContext not found for ", supiOrSuci)
-			c.JSON(http.StatusNotFound, models.ProblemDetails{Status: 404, Cause: "USER_NOT_FOUND"})
-			return
-		}
-		logger.UeAuthLog.Warningln(ausfCurrentContext.Rand)
-		if updateAuthenticationInfo.ResynchronizationInfo.Rand == "" {
-			updateAuthenticationInfo.ResynchronizationInfo.Rand = ausfCurrentContext.Rand
-		}
 		// TS 33.501 clause 6.1.3.3.2: the resynchronisation is for the RAND sent
 		// to the UE in the preceding Authentication Request. Only accept the RAND
-		// and serving network of this UE's authentication context, so that the
-		// UDM never resets SQN from an AUTS bound to another challenge.
-		if !strings.EqualFold(updateAuthenticationInfo.ResynchronizationInfo.Rand, ausfCurrentContext.Rand) ||
-			snName != ausfCurrentContext.ServingNetworkName {
-			logger.UeAuthLog.Warnf("Resync rejected: RAND or serving network does not match the "+
-				"authentication context of %s", supiOrSuci)
+		// and serving network of an authentication in progress for this SUPI or
+		// SUCI, so that the UDM never resets SQN from an AUTS bound to another
+		// challenge.
+		resyncedAuthCtxId, ausfCurrentContext, ok := self.GetAuthCtxByRand(supiOrSuci,
+			updateAuthenticationInfo.ResynchronizationInfo.Rand)
+		if !ok || snName != ausfCurrentContext.ServingNetworkName {
+			logger.UeAuthLog.Warnf("Resync rejected: RAND or serving network does not match an "+
+				"authentication in progress for %s", supiOrSuci)
 			problemDetails := models.ProblemDetails{
 				Status: http.StatusForbidden,
 				Cause:  "AUTHENTICATION_REJECTED",
@@ -317,6 +315,7 @@ func (p *Processor) UeAuthPostRequestProcedure(
 		logger.UeAuthLog.Warningln("Rand: ", updateAuthenticationInfo.ResynchronizationInfo.Rand)
 		authInfoReq.ResynchronizationInfo = updateAuthenticationInfo.ResynchronizationInfo
 		lastEapID = ausfCurrentContext.EapID
+		authCtxId = resyncedAuthCtxId
 	}
 
 	udmUrl, err := p.Consumer().GetUdmUrl(self.NrfUri)
@@ -375,12 +374,13 @@ func (p *Processor) UeAuthPostRequestProcedure(
 	}
 
 	ausfUeContext := ausf_context.NewAusfUeContext(ueid)
+	ausfUeContext.SupiOrSuci = supiOrSuci
 	ausfUeContext.ServingNetworkName = snName
 	ausfUeContext.AuthType = models.Ausf_UEAU_AuthType(authInfoResult.AuthType)
 	ausfUeContext.AuthStatus = models.Ausf_UEAU_AuthResult_ONGOING
 	ausfUeContext.UdmUeauUrl = udmUrl
 
-	locationURI := self.Url + factory.AusfAuthResUriPrefix + "/ue-authentications/" + supiOrSuci
+	locationURI := self.Url + factory.AusfAuthResUriPrefix + "/ue-authentications/" + authCtxId
 	putLink := locationURI
 	switch authInfoResult.AuthType {
 	case models.Udm_UEAU_AuthType_5_G_AKA:
@@ -539,7 +539,7 @@ func (p *Processor) UeAuthPostRequestProcedure(
 		responseBody.Links["eap-session"] = []models.Link{linksValue}
 	}
 
-	self.AddAuthCtx(supiOrSuci, ausfUeContext)
+	self.AddAuthCtx(authCtxId, ausfUeContext)
 	responseBody.AuthType = models.Ausf_UEAU_AuthType(authInfoResult.AuthType)
 
 	c.Header("Location", locationURI)
@@ -625,8 +625,7 @@ func (p *Processor) Auth5gAkaComfirmRequestProcedure(
 	} else {
 		ausfCurrentContext.AuthStatus = models.Ausf_UEAU_AuthResult_FAILURE
 		confirmDataRsp.AuthResult = models.Ausf_UEAU_AuthResult_FAILURE
-		p.logConfirmFailureAndInformUDM(ConfirmationDataResponseID, models.Ausf_UEAU_AuthType_5_G_AKA,
-			servingNetworkName, "5G AKA confirmation failed", ausfCurrentContext.UdmUeauUrl)
+		logger.Auth5gAkaLog.Infoln(servingNetworkName, "5G AKA confirmation failed")
 	}
 
 	if sendErr := p.Consumer().SendAuthResultToUDM(currentSupi, models.Udm_UEAU_AuthType_5_G_AKA, success,
@@ -975,23 +974,4 @@ func ConstructEapNoTypePkt(code radius.EapCode, pktID uint8) string {
 	b[1] = pktID
 	binary.BigEndian.PutUint16(b[2:4], uint16(4))
 	return base64.StdEncoding.EncodeToString(b)
-}
-
-func (p *Processor) logConfirmFailureAndInformUDM(
-	id string, authType models.Ausf_UEAU_AuthType, servingNetworkName, errStr, udmUrl string,
-) {
-	udmAuthType := models.Udm_UEAU_AuthType(authType)
-
-	switch authType {
-	case models.Ausf_UEAU_AuthType_5_G_AKA:
-		logger.Auth5gAkaLog.Infoln(servingNetworkName, errStr)
-		if sendErr := p.Consumer().SendAuthResultToUDM(id, udmAuthType, false, "", udmUrl); sendErr != nil {
-			logger.Auth5gAkaLog.Infoln(sendErr.Error())
-		}
-	case models.Ausf_UEAU_AuthType_EAP_AKA_PRIME:
-		logger.AuthELog.Infoln(errStr)
-		if sendErr := p.Consumer().SendAuthResultToUDM(id, udmAuthType, false, "", udmUrl); sendErr != nil {
-			logger.AuthELog.Infoln(sendErr.Error())
-		}
-	}
 }
