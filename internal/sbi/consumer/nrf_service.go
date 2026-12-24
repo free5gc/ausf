@@ -225,6 +225,11 @@ func (s *nnrfService) processRegisterResponse(
 		}
 	}
 	if applyOAuth2 {
+		if oauth2 {
+			if err := openapi.ValidateOAuthTLS(string(ausfContext.UriScheme), ausfContext.NrfUri); err != nil {
+				return err
+			}
+		}
 		if err := ausfContext.SetOAuth2Required(oauth2); err != nil {
 			return err
 		}

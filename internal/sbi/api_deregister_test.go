@@ -27,6 +27,7 @@ import (
 	"github.com/free5gc/ausf/pkg/app"
 	"github.com/free5gc/ausf/pkg/factory"
 	"github.com/free5gc/openapi/models"
+	"github.com/free5gc/openapi/testutil"
 )
 
 type deregisterTestApp struct {
@@ -45,6 +46,8 @@ type deregisterClaims struct {
 }
 
 func TestDeregisterRouteOAuthAndCleanup(t *testing.T) {
+	fixture := testutil.NewTLS(t)
+	fixture.Configure(t, "https://nrf.example")
 	gin.SetMode(gin.TestMode)
 	const (
 		nrfID     = "73beea45-663c-4bb7-8ad7-c9a2c488dc17"
@@ -168,6 +171,7 @@ func TestDeregisterRouteOAuthAndCleanup(t *testing.T) {
 				request.Header.Set("Authorization", header)
 			}
 			response := httptest.NewRecorder()
+			request.TLS = fixture.ConnectionState()
 			router.ServeHTTP(response, request)
 
 			// Only successful requests may remove the target UE context;
@@ -190,6 +194,7 @@ func TestDeregisterRouteOAuthAndCleanup(t *testing.T) {
 				retry := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(body))
 				retry.Header = request.Header.Clone()
 				repeat := httptest.NewRecorder()
+				retry.TLS = fixture.ConnectionState()
 				router.ServeHTTP(repeat, retry)
 				require.Equal(t, http.StatusNotFound, repeat.Code)
 			}
@@ -215,6 +220,7 @@ func TestDeregisterRouteOAuthAndCleanup(t *testing.T) {
 				request.Header.Set("Authorization", "Bearer "+token)
 			}
 			response := httptest.NewRecorder()
+			request.TLS = fixture.ConnectionState()
 			router.ServeHTTP(response, request)
 			want := http.StatusUnauthorized
 			if authorized {

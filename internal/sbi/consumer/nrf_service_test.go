@@ -27,6 +27,7 @@ import (
 	"github.com/free5gc/openapi"
 	"github.com/free5gc/openapi/models"
 	Nnrf_NFDiscovery "github.com/free5gc/openapi/nrf/NFDisc"
+	"github.com/free5gc/openapi/testutil"
 	"github.com/free5gc/util/nfheartbeat"
 )
 
@@ -392,12 +393,20 @@ func TestRegisterNFInstance(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			consumer := newNrfTestConsumer(t)
+			nrfURI := testNrfUri
+			if tt.applyOAuth2 {
+				nrfURI = strings.Replace(testNrfUri, "http:", "https:", 1)
+				consumer.Context().NrfUri = nrfURI
+				consumer.Context().UriScheme = "https"
+				testutil.NewTLS(t).Configure(t, nrfURI)
+				openapi.InterceptInnerHttp2Client(t, true)
+			}
 			consumer.heartbeatTimer = tt.initialTimer
 			if tt.withNrfCert {
 				consumer.Context().NrfCertPem = newNrfTestCertificate(t, tt.nrfCertID)
 			}
 
-			gock.New(testNrfUri).
+			gock.New(nrfURI).
 				Put(testNfIdPath).
 				Reply(tt.status).
 				JSON(tt.body)
@@ -614,6 +623,14 @@ func TestRegisterNFInstanceAcceptsCompatibleResponse(t *testing.T) {
 		for _, tt := range tests {
 			t.Run(fmt.Sprintf("%d/%s", status, tt.name), func(t *testing.T) {
 				consumer := newNrfTestConsumer(t)
+				nrfURI := testNrfUri
+				if tt.applyOAuth2 && tt.wantOAuth2 {
+					nrfURI = strings.Replace(testNrfUri, "http:", "https:", 1)
+					consumer.Context().NrfUri = nrfURI
+					consumer.Context().UriScheme = "https"
+					testutil.NewTLS(t).Configure(t, nrfURI)
+					openapi.InterceptInnerHttp2Client(t, true)
+				}
 				self := consumer.Context()
 				self.OAuth2Required = tt.initialOAuth2
 				if tt.initialOAuth2 {
@@ -627,8 +644,8 @@ func TestRegisterNFInstanceAcceptsCompatibleResponse(t *testing.T) {
 				if tt.change != nil {
 					tt.change(body)
 				}
-				gock.New(testNrfUri).Put(testNfIdPath).Reply(status).
-					SetHeader("Location", testNrfUri+testNfIdPath).JSON(body)
+				gock.New(nrfURI).Put(testNfIdPath).Reply(status).
+					SetHeader("Location", nrfURI+testNfIdPath).JSON(body)
 
 				require.NoError(t, consumer.RegisterNFInstance(testCtx(t), tt.applyOAuth2))
 				require.True(t, gock.IsDone())
