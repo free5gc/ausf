@@ -39,12 +39,6 @@ const (
 	AusfUpuprotectionResUriPrefix = "/nausf-upuprotection/v1"
 )
 
-// AusfDefaultUeAuthContextExpire bounds how long an AusfUeContext / SUCI-SUPI
-// pair may live without reaching a terminal auth result before the
-// background reaper reclaims it (crashed AMF, lost UE, or an abandoned
-// resync never signal AUSF to clean up on their own).
-const AusfDefaultUeAuthContextExpire = 60 * time.Second
-
 type Config struct {
 	Info          *Info          `yaml:"info" valid:"required"`
 	Configuration *Configuration `yaml:"configuration" valid:"required"`
@@ -100,6 +94,13 @@ type Logger struct {
 func (c *Configuration) validate() (bool, error) {
 	if c.NfInstanceId == "" {
 		c.NfInstanceId = uuid.New().String()
+	}
+
+	if c.UeAuthContextExpire != nil && *c.UeAuthContextExpire < 0 {
+		var errs govalidator.Errors
+		errs = append(errs, fmt.Errorf("ueAuthContextExpire must not be negative, got %s; use 0 to disable",
+			*c.UeAuthContextExpire))
+		return false, error(errs)
 	}
 
 	if sbi := c.Sbi; sbi != nil {
@@ -511,13 +512,14 @@ func (c *Config) GetPingTimeout() time.Duration {
 	return *c.Configuration.PingTimeout
 }
 
-// GetUeAuthContextExpire bounds how long an AusfUeContext may sit without
-// reaching a terminal auth result before the background reaper reclaims it.
+// GetUeAuthContextExpire returns how long a confirmed authentication context
+// is kept before the optional reaper removes it. 0, the default, keeps
+// every context until a UDM Deregister clears it.
 func (c *Config) GetUeAuthContextExpire() time.Duration {
 	c.RLock()
 	defer c.RUnlock()
 	if c.Configuration == nil || c.Configuration.UeAuthContextExpire == nil {
-		return AusfDefaultUeAuthContextExpire
+		return 0
 	}
 	return *c.Configuration.UeAuthContextExpire
 }

@@ -52,8 +52,8 @@ type AusfUeContext struct {
 	AuthType           models.Ausf_UEAU_AuthType
 	AuthStatus         models.Ausf_UEAU_AuthResult
 	UdmUeauUrl         string
-	// ConfirmedAt lets the background reaper find confirmed contexts that
-	// were never cleared by an explicit Deregister call.
+	// ConfirmedAt is when the authentication was confirmed, for the optional
+	// reaper of confirmed contexts (see ReapStaleUeAuthContexts).
 	ConfirmedAt time.Time
 
 	// for 5G AKA
@@ -192,7 +192,7 @@ func (c *AUSFContext) ConfirmAuthCtx(authCtxId string, ue *AusfUeContext) {
 		delete(c.authCtxs, authCtxId)
 	}
 	c.authCtxMu.Unlock()
-	ue.ConfirmedAt = time.Now()
+	ue.ConfirmedAt = now()
 	c.UePool.Store(ue.Supi, ue)
 }
 
@@ -205,33 +205,43 @@ func (c *AUSFContext) RemoveUEAuthenticationContext(supi string) bool {
 	return found
 }
 
-// ReapStaleUeAuthContexts removes every confirmed AusfUeContext that has sat
-// in UePool longer than ttl without an explicit TS 29.509 Deregister call -
-// a crashed AMF or a UE that never properly detaches leaves one behind
-// forever otherwise, since nothing else clears it. It returns the number of
-// contexts reaped.
+// ReapStaleUeAuthContexts removes every confirmed AusfUeContext that was
+// confirmed more than ttl ago, and returns how many it removed. It only touches
+// UePool, the confirmed contexts; unconfirmed attempts live in authCtxs and
+// expire on their own (authCtxLifetime).
 //
-// Each stale entry is deleted with CompareAndDelete against the exact
-// *AusfUeContext found during the scan, not a LoadAndDelete by key: the scan
-// and the delete are two separate passes, so without this a SUPI that
-// re-authenticates in between could have that fresh confirmation deleted
-// instead of the stale one it replaced.
+// Nothing here knows whether the UE is still registered, so ttl must exceed
+// the longest time a registered UE can go without re-authenticating; deciding
+// that a context is stale is otherwise the UDM's call (TS 29.509 clause
+// 5.2.2.3.1), which clears it with a Deregister.
 func (c *AUSFContext) ReapStaleUeAuthContexts(ttl time.Duration) int {
-	now := time.Now()
-	type staleEntry struct {
-		key, value any
-	}
-	var stale []staleEntry
-	c.UePool.Range(func(key, value any) bool {
-		if ue, ok := value.(*AusfUeContext); ok && now.Sub(ue.ConfirmedAt) > ttl {
-			stale = append(stale, staleEntry{key: key, value: value})
+	return c.reapUeAuthContexts(c.staleUeAuthContexts(ttl))
+}
+
+type staleUeAuthContext struct {
+	supi any
+	ue   *AusfUeContext
+}
+
+func (c *AUSFContext) staleUeAuthContexts(ttl time.Duration) []staleUeAuthContext {
+	at := now()
+	var stale []staleUeAuthContext
+	c.UePool.Range(func(supi, value any) bool {
+		if ue, ok := value.(*AusfUeContext); ok && at.Sub(ue.ConfirmedAt) > ttl {
+			stale = append(stale, staleUeAuthContext{supi: supi, ue: ue})
 		}
 		return true
 	})
+	return stale
+}
 
+// reapUeAuthContexts deletes each scanned context only if it is still the one
+// stored under its SUPI, so a UE that re-authenticated since the scan keeps
+// its new confirmation.
+func (c *AUSFContext) reapUeAuthContexts(stale []staleUeAuthContext) int {
 	reaped := 0
-	for _, e := range stale {
-		if c.UePool.CompareAndDelete(e.key, e.value) {
+	for _, s := range stale {
+		if c.UePool.CompareAndDelete(s.supi, s.ue) {
 			reaped++
 		}
 	}

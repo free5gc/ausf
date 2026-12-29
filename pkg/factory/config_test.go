@@ -2,6 +2,7 @@ package factory
 
 import (
 	"testing"
+	"time"
 
 	"github.com/asaskevich/govalidator"
 
@@ -65,6 +66,31 @@ func TestNfHeartBeatTimerRange(t *testing.T) {
 			fieldErr := govalidator.ErrorByField(err, "NfHeartBeatTimer")
 			if gotErr := fieldErr != ""; gotErr != tt.wantErr {
 				t.Errorf("nfHeartBeatTimer %d: field error = %q, want error %v", tt.timer, fieldErr, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestUeAuthContextExpire(t *testing.T) {
+	var unset Config
+	if got := unset.GetUeAuthContextExpire(); got != 0 {
+		t.Errorf("unset ueAuthContextExpire = %s, want 0 (reaper off)", got)
+	}
+
+	for _, tt := range []struct {
+		name    string
+		expire  time.Duration
+		wantErr bool
+	}{
+		{name: "zero disables the reaper", expire: 0},
+		{name: "hours", expire: 2 * time.Hour},
+		{name: "negative", expire: -5 * time.Second, wantErr: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c := &Configuration{UeAuthContextExpire: &tt.expire}
+			_, err := c.validate()
+			if (err != nil) != tt.wantErr {
+				t.Errorf("validate() error = %v, want error %v", err, tt.wantErr)
 			}
 		})
 	}

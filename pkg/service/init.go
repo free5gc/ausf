@@ -177,8 +177,10 @@ func (a *AusfApp) Start() {
 	a.wg.Add(1)
 	go a.listenShutdownEvent()
 
-	a.wg.Add(1)
-	go a.reapStaleUeAuthContexts()
+	if a.cfg.GetUeAuthContextExpire() > 0 {
+		a.wg.Add(1)
+		go a.reapStaleUeAuthContexts()
+	}
 
 	if err := a.sbiServer.Run(a.ctx, &a.wg); err != nil {
 		logger.MainLog.Fatalf("Run SBI server failed: %+v", err)
@@ -205,10 +207,8 @@ func (a *AusfApp) listenShutdownEvent() {
 	a.terminateProcedure()
 }
 
-// reapStaleUeAuthContexts periodically clears AUSF UE authentication
-// contexts abandoned mid-handshake (crashed AMF, lost UE, a dropped resync)
-// - nothing else ever deletes those, so without this the context pool grows
-// without bound under sustained load.
+// reapStaleUeAuthContexts periodically removes confirmed authentication
+// contexts older than ueAuthContextExpire. It only runs when that is set.
 func (a *AusfApp) reapStaleUeAuthContexts() {
 	defer func() {
 		if p := recover(); p != nil {
@@ -218,7 +218,7 @@ func (a *AusfApp) reapStaleUeAuthContexts() {
 	}()
 
 	ttl := a.cfg.GetUeAuthContextExpire()
-	ticker := time.NewTicker(ttl / 2)
+	ticker := time.NewTicker(max(ttl/2, time.Second))
 	defer ticker.Stop()
 
 	for {
