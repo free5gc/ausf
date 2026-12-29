@@ -1,6 +1,7 @@
 package factory
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -88,9 +89,12 @@ func TestUeAuthContextExpire(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			c := &Configuration{UeAuthContextExpire: &tt.expire}
+			// The other required fields are unset, so validate() always fails;
+			// only whether it names ueAuthContextExpire is under test.
 			_, err := c.validate()
-			if (err != nil) != tt.wantErr {
-				t.Errorf("validate() error = %v, want error %v", err, tt.wantErr)
+			named := err != nil && strings.Contains(err.Error(), "ueAuthContextExpire")
+			if named != tt.wantErr {
+				t.Errorf("validate() error = %v, names ueAuthContextExpire = %v, want %v", err, named, tt.wantErr)
 			}
 		})
 	}
